@@ -9,11 +9,11 @@ The MIT License (MIT)
 Copyright (c) 2018 Louis Abraham <louis.abraham@yahoo.fr>
 Laurent Clevy (@lorenzo2472)
 # from https://github.com/lclevy/firepwd/blob/master/firepwd.py
-\x1B[34m\033[F\033[F
+\x1b[34m\033[F\033[F
 
 ffpass can import and export passwords from Firefox Quantum.
 
-\x1B[0m\033[1m\033[F\033[F
+\x1b[0m\033[1m\033[F\033[F
 
 example of usage:
     ffpass export --file passwords.csv
@@ -28,30 +28,28 @@ If you found this code useful, add a star on <https://github.com/louisabraham/ff
 """
 
 
+import argparse
+import binascii
+import csv
+import json
+import logging
+import os.path
+import secrets
+import sqlite3
+import string
 import sys
 from base64 import b64decode, b64encode
-from hashlib import sha1, pbkdf2_hmac
-import argparse
-import json
-from pathlib import Path
-import csv
-import secrets
-from getpass import getpass
-from uuid import uuid4
 from datetime import datetime
+from getpass import getpass
+from hashlib import pbkdf2_hmac, sha1, sha256, sha512
+from pathlib import Path
 from urllib.parse import urlparse
-import sqlite3
-import os.path
-import logging
-import string
+from uuid import uuid4
 
+from Crypto.Cipher import AES, DES3
 from pyasn1.codec.der.decoder import decode as der_decode
 from pyasn1.codec.der.encoder import encode as der_encode
-from pyasn1.type.univ import Sequence, OctetString, ObjectIdentifier
-from Crypto.Cipher import AES, DES3
-
-# noqa: W503
-# line break before binary operator
+from pyasn1.type.univ import ObjectIdentifier, OctetString, Sequence
 
 MAGIC1 = b"\xf8\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01"
 
@@ -76,6 +74,12 @@ class WrongPassword(Exception):
     pass
 
 
+class IncompatibleCryptoError(WrongPassword):
+    """Raised when encryption parameters are detected that ffpass cannot handle (e.g. 14-byte IV), suggesting the password might be correct but verification failed."""
+
+    pass
+
+
 class NoProfile(Exception):
     pass
 
@@ -94,13 +98,13 @@ def censor(data):
 
     third = length // 3
     two_thirds = (2 * length) // 3
-    return f"{s[:third]}.....{s[two_thirds:]}"
+    return f"{s[:third]}...{s[two_thirds:]}"
 
 
 def clean_iv(iv_bytes):
     if len(iv_bytes) == 14:
-        return b'\x04\x0e' + iv_bytes
-    elif len(iv_bytes) == 18 and iv_bytes.startswith(b'\x04\x10'):
+        return b"\x04\x0e" + iv_bytes
+    elif len(iv_bytes) == 18 and iv_bytes.startswith(b"\x04\x10"):
         return iv_bytes[2:]
     return iv_bytes
 
@@ -118,6 +122,7 @@ def PKCS7unpad(b):
 
 def decrypt3DES(globalSalt, masterPassword, entrySalt, encryptedData):
     import hmac
+
     hp = sha1(globalSalt + masterPassword.encode()).digest()
     pes = entrySalt + b"\x00" * (20 - len(entrySalt))
     chp = sha1(hp + entrySalt).digest()
@@ -131,7 +136,30 @@ def decrypt3DES(globalSalt, masterPassword, entrySalt, encryptedData):
     return DES3.new(key, DES3.MODE_CBC, iv).decrypt(encryptedData)
 
 
-def decrypt_key_entry(a11, global_salt, master_password):
+def hash_password(global_salt, pwd, method):
+    if method == "sha1":
+        return sha1(global_salt + pwd.encode("utf-8")).digest()
+    elif method == "sha256":
+        return sha256(global_salt + pwd.encode("utf-8")).digest()
+    elif method == "plaintext":
+        return pwd.encode("utf-8")
+    elif method == "sha256_no_salt":
+        return sha256(pwd.encode("utf-8")).digest()
+    elif method == "sha1_no_salt":
+        return sha1(pwd.encode("utf-8")).digest()
+    elif method == "concat":
+        return global_salt + pwd.encode("utf-8")
+
+    # SHA512 Variants
+    elif method == "sha512":
+        return sha512(global_salt + pwd.encode("utf-8")).digest()
+    elif method == "sha512_no_salt":
+        return sha512(pwd.encode("utf-8")).digest()
+
+    raise ValueError(f"Unknown hashing method: {method}")
+
+
+def decrypt_key_entry(a11, global_salt, master_password, hash_method="sha1"):
     try:
         decoded, _ = der_decode(a11)
         key_oid = decoded[0][0].asTuple()
@@ -145,10 +173,12 @@ def decrypt_key_entry(a11, global_salt, master_password):
             key_len = int(pbkdf2_params[2])
 
             logging.debug(f"  > Method: PBKDF2-HMAC-SHA256 | Iterations: {iters}")
-            logging.debug(f"  > Salt: {censor(entry_salt)} (Local) + {censor(global_salt)} (Global)")
+            logging.debug(
+                f"  > Salt: {censor(entry_salt)} (Local) + {censor(global_salt)} (Global)"
+            )
 
-            enc_pwd = sha1(global_salt + master_password.encode('utf-8')).digest()
-            k = pbkdf2_hmac('sha256', enc_pwd, entry_salt, iters, dklen=key_len)
+            enc_pwd = hash_password(global_salt, master_password, hash_method)
+            k = pbkdf2_hmac("sha256", enc_pwd, entry_salt, iters, dklen=key_len)
 
             iv = clean_iv(decoded[0][1][1][1].asOctets())
             logging.debug(f"  > Cipher: AES-256-CBC | IV: {censor(iv)}")
@@ -162,19 +192,23 @@ def decrypt_key_entry(a11, global_salt, master_password):
             ciphertext = decoded[1].asOctets()
 
             logging.debug("  > Method: PKCS12-3DES-Derivation")
-            logging.debug(f"  > Salt: {censor(entry_salt)} (Local) + {censor(global_salt)} (Global)")
+            logging.debug(
+                f"  > Salt: {censor(entry_salt)} (Local) + {censor(global_salt)} (Global)"
+            )
 
-            return PKCS7unpad(decrypt3DES(global_salt, master_password, entry_salt, ciphertext))
+            return PKCS7unpad(
+                decrypt3DES(global_salt, master_password, entry_salt, ciphertext)
+            )
 
     except Exception as e:
         logging.debug(f"  > Failed: {e}")
         return None
 
 
-def verify_password(global_salt, item2, pwd):
+def verify_password(global_salt, item2, pwd):  # noqa: C901
     """
-    Verifies the master password against the metadata entry (item2).
     Raises WrongPassword on failure.
+    Returns the successful hashing method ('sha1' or 'sha256').
     """
     try:
         decodedItem2, _ = der_decode(item2)
@@ -183,27 +217,98 @@ def verify_password(global_salt, item2, pwd):
         except (IndexError, AttributeError):
             raise ValueError("Could not decode password validation data structure.")
 
-        if algorithm_oid == OID_PKCS12_3DES:
-            entrySalt = decodedItem2[0][1][0].asOctets()
-            cipherT = decodedItem2[1].asOctets()
-            clearText = decrypt3DES(global_salt, pwd, entrySalt, cipherT)
-        elif algorithm_oid == OID_PBES2:
-            algo = decodedItem2[0][1][0]
-            pbkdf2_params = algo[1]
-            entry_salt = pbkdf2_params[0].asOctets()
-            iters = int(pbkdf2_params[1])
-            key_len = int(pbkdf2_params[2])
-            enc_pwd = sha1(global_salt + pwd.encode('utf-8')).digest()
-            k = pbkdf2_hmac('sha256', enc_pwd, entry_salt, iters, dklen=key_len)
-            iv = clean_iv(decodedItem2[0][1][1][1].asOctets())
-            cipher = AES.new(k, AES.MODE_CBC, iv)
-            clearText = cipher.decrypt(decodedItem2[1].asOctets())
-        else:
-            raise ValueError(f"Unknown encryption method OID: {algorithm_oid}")
+        # Try various hashing combinations to guess the correct pre-hashing used by Firefox
+        methods_to_try = [
+            "sha1",
+            "sha256",
+            "plaintext",
+            "sha512",
+            "sha256_no_salt",
+            "sha1_no_salt",
+            "sha512_no_salt",
+        ]
+        seen_14_byte_iv = False
+        for method in methods_to_try:
+            try:
+                logging.debug(
+                    f"Attempting verification with method: {method}. Input Pwd Len: {len(pwd)}"
+                )
+                if algorithm_oid == OID_PKCS12_3DES:
+                    entrySalt = decodedItem2[0][1][0].asOctets()
+                    cipherT = decodedItem2[1].asOctets()
+                    clearText = decrypt3DES(global_salt, pwd, entrySalt, cipherT)
+                    if clearText == b"password-check\x02\x02":
+                        logging.info(f"Verified: Method={method} (3DES)")
+                        return method
 
-        if clearText != b"password-check\x02\x02":
-            raise WrongPassword()
+                elif algorithm_oid == OID_PBES2:
+                    algo = decodedItem2[0][1][0]
+                    pbkdf2_params = algo[1]
+                    entry_salt = pbkdf2_params[0].asOctets()
+                    iters = int(pbkdf2_params[1])
+                    key_len = int(pbkdf2_params[2])
 
+                    hmac_algo = "sha256"
+                    if len(pbkdf2_params) > 3:
+                        prf_oid = pbkdf2_params[3][0].asTuple()
+                        if prf_oid == (1, 2, 840, 113549, 2, 7):
+                            hmac_algo = "sha1"
+                        elif prf_oid == (1, 2, 840, 113549, 2, 9):
+                            hmac_algo = "sha256"
+                        elif prf_oid == (1, 2, 840, 113549, 2, 11):
+                            hmac_algo = "sha512"
+
+                    cipher_params = decodedItem2[0][1][1]
+                    raw_iv = cipher_params[1].asOctets()
+
+                    iv_candidates = [("standard", raw_iv)]
+                    if len(raw_iv) == 14:
+                        seen_14_byte_iv = True
+                        iv_candidates = [
+                            ("clean_iv", b"\x04\x0e" + raw_iv),
+                            ("pad_start_null", b"\x00\x00" + raw_iv),
+                            ("pad_end_null", raw_iv + b"\x00\x00"),
+                        ]
+
+                    cipherT = decodedItem2[1].asOctets()
+                    for iv_name, iv in iv_candidates:
+
+                        try:
+                            enc_pwd = hash_password(global_salt, pwd, method)
+                            k = pbkdf2_hmac(
+                                hmac_algo, enc_pwd, entry_salt, iters, dklen=key_len
+                            )
+                            cipher = AES.new(k, AES.MODE_CBC, iv)
+                            clearText = cipher.decrypt(cipherT)
+
+                            if clearText == b"password-check\x02\x02":
+                                logging.info(f"Verified: Method={method}, IV={iv_name}")
+                                if iv_name == "pad_start_null":
+                                    logging.warning(
+                                        "NOTICE: Profile uses NULL-PREFIXED IVs."
+                                    )
+                                return method
+                            else:
+                                logging.debug(
+                                    f"    Mismatch: {method} / {iv_name} -> {clearText.hex()}"
+                                )
+
+                        except Exception:
+                            continue
+                else:
+                    raise ValueError(f"Unknown OID: {algorithm_oid}")
+
+            except Exception as outer_e:
+                logging.debug(f"Method {method} skipped: {outer_e}")
+                continue
+
+        if seen_14_byte_iv:
+            raise IncompatibleCryptoError()
+
+        raise WrongPassword()
+
+    except WrongPassword:
+        raise
     except Exception as e:
         logging.debug(f"Password check failed: {e}")
         raise WrongPassword()
@@ -227,7 +332,7 @@ def get_all_keys(directory, pwd=""):
     logging.info(f"[*] Global Salt: {censor(global_salt)}")
 
     # 2. VERIFY PASSWORD EXPLICITLY
-    verify_password(global_salt, item2, pwd)
+    hash_method = verify_password(global_salt, item2, pwd)
     logging.info("[*] Password Verified Correctly")
 
     # 3. Find ALL Keys
@@ -244,10 +349,12 @@ def get_all_keys(directory, pwd=""):
     for idx, (a11, a102) in enumerate(rows):
         logging.debug(f"[*] Attempting to decrypt Key #{idx} (ID: {censor(a102)})...")
 
-        key = decrypt_key_entry(a11, global_salt, pwd)
+        key = decrypt_key_entry(a11, global_salt, pwd, hash_method)
 
         if key:
-            logging.info(f"[*] Decrypted Key #{idx}: {len(key)} bytes | ID: {a102.hex()}")
+            logging.info(
+                f"[*] Decrypted Key #{idx}: {len(key)} bytes | ID: {a102.hex()}"
+            )
             found_keys.append(key)
         else:
             logging.debug(f"[*] Key #{idx}: Failed to decrypt (Corrupt?)")
@@ -255,7 +362,9 @@ def get_all_keys(directory, pwd=""):
     if not found_keys:
         # Rows existed, but none decrypted successfully.
         # Since password was verified in step 2, this IS corruption.
-        raise Exception("Database corrupted: Password verified, but no valid master keys could be decrypted.")
+        raise Exception(
+            "Database corrupted: Password verified, but no valid master keys could be decrypted."
+        )
 
     return found_keys, global_salt
 
@@ -267,7 +376,7 @@ def try_decrypt_login(key, ciphertext, iv):
             cipher = AES.new(key, AES.MODE_CBC, iv)
             pt = cipher.decrypt(ciphertext)
             res = PKCS7unpad(pt)
-            text = res.decode('utf-8')
+            text = res.decode("utf-8")
             if is_valid_text(text):
                 return text, "AES-Standard"
         except Exception:
@@ -279,7 +388,7 @@ def try_decrypt_login(key, ciphertext, iv):
             cipher = DES3.new(key, DES3.MODE_CBC, iv[:8])
             pt = cipher.decrypt(ciphertext)
             res = PKCS7unpad(pt)
-            text = res.decode('utf-8')
+            text = res.decode("utf-8")
             if is_valid_text(text):
                 return text, "3DES-Standard"
         except Exception:
@@ -391,14 +500,20 @@ def readCSV(csv_file):
                 logging.debug(f"Breaking loop since we got an empty row at index={i}.")
                 break
             # Heuristic: if it lacks a URL (index=1) and has user,pass (index=2,3), assume it's a header and continue
-            if (
-                first_row[0].lower() in {"url", "hostname", "website", "site", "address", "link"}
-                or (
-                    first_row[1].lower() in {"username", "uname", "user", "u"}
-                    and first_row[2].lower() in {"password", "passwd", "pass", "p"}
-                )
+            if first_row[0].lower() in {
+                "url",
+                "hostname",
+                "website",
+                "site",
+                "address",
+                "link",
+            } or (
+                first_row[1].lower() in {"username", "uname", "user", "u"}
+                and first_row[2].lower() in {"password", "passwd", "pass", "p"}
             ):
-                logging.debug(f"Continuing (skipping) over first row: index=0, [is_header={True}].")
+                logging.debug(
+                    f"Continuing (skipping) over first row: index=0, [is_header={True}]."
+                )
                 continue
 
             # ~~~ END peek at first row ~~~~~~~~~~
@@ -431,9 +546,9 @@ def rawURL(url):
 def addNewLogins(key, jsonLogins, logins):
     nextId = jsonLogins["nextId"]
     timestamp = int(datetime.now().timestamp() * 1000)
-    logging.warning(f'adding {len(logins)} logins')
+    logging.warning(f"adding {len(logins)} logins")
     for i, (url, username, password) in enumerate(logins, nextId):
-        logging.info(f'adding {url} {username}')
+        logging.info(f"adding {url} {username}")
         entry = {
             "id": i,
             "hostname": url,
@@ -471,9 +586,37 @@ def getProfiles() -> list[Path]:
     return profiles
 
 
+def get_native_logins(directory, password):
+    """
+    Attempts to decrypt logins using safe, native NSS interactions via ctypes.
+    Returns list of logins or None/Empty list on failure.
+    """
+    try:
+        # Import explicitly to handle potential path issues
+        try:
+            from ffpass.nss import decrypt_logins_native
+        except ImportError:
+            try:
+                from nss import decrypt_logins_native
+            except ImportError:
+                import sys
+
+                root_dir = str(Path(__file__).resolve().parent.parent)
+                if root_dir not in sys.path:
+                    sys.path.append(root_dir)
+                from ffpass.nss import decrypt_logins_native
+
+        return decrypt_logins_native(directory, password)
+    except Exception as e:
+        logging.debug(f"Native decryption attempt failed: {e}")
+        return None
+
+
 def guessDir() -> Path:
     if sys.platform not in PROFILE_GUESS_DIRS:
-        logging.error(f"Automatic profile selection is not supported for {sys.platform}")
+        logging.error(
+            f"Automatic profile selection is not supported for {sys.platform}"
+        )
         logging.error("Please specify a profile to parse (-d path/to/profile)")
         raise NoProfile
 
@@ -484,8 +627,10 @@ def guessDir() -> Path:
         raise NoProfile
 
     if len(profiles) > 1:
-        logging.error("More than one profile detected. Please specify a profile to parse (-d path/to/profile)")
-        logging.error("valid profiles:\n\t\t" + '\n\t\t'.join(map(str, profiles)))
+        logging.error(
+            "More than one profile detected. Please specify a profile to parse (-d path/to/profile)"
+        )
+        logging.error("valid profiles:\n\t\t" + "\n\t\t".join(map(str, profiles)))
         raise NoProfile
 
     profile_path = profiles[0]
@@ -494,40 +639,189 @@ def guessDir() -> Path:
     return profile_path
 
 
-def askpass(directory):
-    password = ""
+def askpass(directory, allow_native=False):
+    # Determine initial password source
+    password = os.environ.get("FFPASS_SECRET", "")
+    is_interactive = sys.stdin.isatty() and not password
+
+    # If interactive and no env secret, prompt immediately for the first attempt
+    if is_interactive:
+        password = getpass("Master Password: ")
+
     n = 0
-    # Allow 1 automatic check + 2 user prompts = 3 attempts total.
-    # The condition "n < n_max" must allow n=0, n=1, n=2.
-    n_max = 3
+    # Max attempts: If env var set, try it once. If fails and non-interactive, stop.
+    # If interactive, allow retry.
+    # User requested trying "twice".
+    n_max = 2
+
     while True:
+        # 1. Try Python Protocol
         try:
             keys, _ = get_all_keys(directory, password)
             # Prefer 32-byte key, fallback to first
             best_key = next((k for k in keys if len(k) == 32), keys[0])
-            logging.info(f"Selected Master Key: {len(best_key)} bytes (from {len(keys)} candidates)")
-            return best_key
-        except WrongPassword:
-            n += 1
-            if n >= n_max:
-                break
-            password = getpass("Master Password: ")
+            logging.info(
+                f"Selected Master Key: {len(best_key)} bytes (from {len(keys)} candidates)"
+            )
+            return best_key, None
+        except (WrongPassword, IncompatibleCryptoError):
+            # Python protocol failed.
+            pass  # Fall through to native check
 
-    if n > 0:
-        logging.error(f"wrong master password after {n_max - 1} prompts!")
-    return None
+        # 2. Try Native Protocol (Fallback)
+        if allow_native:
+            # We treat native failure as silent (wrong password) unless it succeeds.
+            # But we might want to log if it was attempted.
+            native_res = get_native_logins(directory, password)
+            if native_res:
+                logging.info("Successfully authenticated via Native NSS backend.")
+                return None, native_res
+
+        # 3. Handle Failure / Retry Loop
+        n += 1
+
+        # If we are non-interactive/env-var based, do NOT loop unless we are falling back to interactive?
+        # If FFPASS_SECRET was used (n=1 checked), and verification failed...
+        if os.environ.get("FFPASS_SECRET"):
+            logging.error("FFPASS_SECRET verification failed (both Python and Native).")
+            break
+
+        if n >= n_max:
+            logging.error(f"Wrong master password after {n} prompts.")
+            break
+
+        print("Wrong password. Please try again.")
+        password = getpass("Master Password: ")
+
+    return None, None
+
+
+def main_inspect(args):  # noqa: C901
+    db_path = args.directory / "key4.db"
+    if not db_path.exists():
+        logging.error(f"Error: {db_path} not found.")
+        return
+
+    print(f"Inspecting Profile: {args.directory}")
+    print(f"Database: {db_path}")
+
+    conn = sqlite3.connect(str(db_path))
+    c = conn.cursor()
+
+    print("\n[METADATA]")
+    c.execute("SELECT id, item1, item2 FROM metadata WHERE id = 'password'")
+    row = c.fetchone()
+    if row:
+        print(f"  ID: {row[0]}")
+        if args.reveal_keys:
+            print(f"  Global Salt: {binascii.hexlify(row[1]).decode()}")
+        else:
+            gs_hex = binascii.hexlify(row[1]).decode()
+            print(f"  Global Salt: {censor(gs_hex)} (Use --reveal-keys to show full)")
+        print(f"  Password Check Data ({len(row[2])} bytes)")
+
+        try:
+            decoded, _ = der_decode(row[2])
+            # Structure is typically:
+            # Sequence:
+            #   Sequence (AlgorithmIdentifier for KDF): e.g. pkcs5PBES2
+            #     OID
+            #     Sequence (PBES2-params):
+            #       Sequence (KeyDerivationFunc):
+            #         OID (pkcs5PBKDF2)
+            #         Sequence (PBKDF2-params): [salt, iters, keylen, prf]
+            #       Sequence (EncryptionScheme):
+            #         OID (aes256-cbc)
+            #         OctetString (IV)
+            #   OctetString (Ciphertext)
+
+            pbes2_params = decoded[0][1]
+            kdf_seq = pbes2_params[0]
+            kdf_oid = kdf_seq[0]
+            pbkdf2_params = kdf_seq[1]
+
+            print(f"  KDF OID: {kdf_oid} (Expected: {OID_PBES2} for PBES2)")
+
+            salt = pbkdf2_params[0]
+            iters = pbkdf2_params[1]
+            key_length = pbkdf2_params[2]
+
+            if args.reveal_keys:
+                print(f"    Salt: {binascii.hexlify(salt.asOctets()).decode()}")
+            else:
+                s_hex = binascii.hexlify(salt.asOctets()).decode()
+                print(f"    Salt: {censor(s_hex)} (Use --reveal-keys to show full)")
+            print(f"    Iterations: {iters}")
+            print(f"    Key Length: {key_length}")
+
+            hmac_algo = "Unknown (Default/SHA1)"
+            if len(pbkdf2_params) > 3:
+                prf_oid = pbkdf2_params[3][0].asTuple()
+                if prf_oid == (1, 2, 840, 113549, 2, 7):
+                    hmac_algo = "HMAC-SHA1"
+                elif prf_oid == (1, 2, 840, 113549, 2, 9):
+                    hmac_algo = "HMAC-SHA256"
+                elif prf_oid == (1, 2, 840, 113549, 2, 11):
+                    hmac_algo = "HMAC-SHA512"
+                else:
+                    hmac_algo = f"OID {prf_oid}"
+            print(f"    PRF: {hmac_algo}")
+
+            # Encryption Scheme
+            enc_scheme = pbes2_params[1]
+            enc_oid = enc_scheme[0]
+            iv = enc_scheme[1].asOctets()
+
+            print("  Encryption Scheme:")
+            print(f"    OID: {enc_oid}")
+            if args.reveal_keys:
+                print(f"    IV: {binascii.hexlify(iv).decode()} (Length: {len(iv)})")
+            else:
+                iv_hex = binascii.hexlify(iv).decode()
+                print(f"    IV: {censor(iv_hex)} (Length: {len(iv)})")
+
+            if len(iv) == 14:
+                print("\n  [!] WARNING: Non-standard 14-byte IV detected.")
+                print("  [!] This profile REQUIRES Native NSS backend for decryption.")
+            elif len(iv) == 16:
+                print("  [OK] Standard 16-byte IV.")
+
+        except Exception as e:
+
+            print(f"  [ERROR] ASN.1 Decode Failed: {e}")
+            logging.debug(e, exc_info=True)
+    else:
+        print("  No 'password' entry found via SELECT.")
+
+    print("\n[KEYS]")
+    c.execute("SELECT count(*) FROM nssPrivate")
+    count = c.fetchone()[0]
+    print(f"  nssPrivate Entries: {count}")
+
+    conn.close()
 
 
 def main_export(args):
-    # Removed try/except NoDatabase here to let it bubble to main() for proper logging
-    key = askpass(args.directory)
+    # args.directory is passed. allow_native=True for export.
+    key, native_logins = askpass(args.directory, allow_native=True)
 
-    if not key:
+    if native_logins:
+        # Native backend succeeded where python failed (or was chosen)
+        # Convert to list of tuples for CSV writer
+        logins = []
+        for login in native_logins:
+            logins.append((login["hostname"], login["username"], login["password"]))
+
+    elif key:
+        # Python backend succeeded
+        jsonLogins = getJsonLogins(args.directory)
+        logins = exportLogins(key, jsonLogins)
+
+    else:
+        # Both failed or user cancelled
         logging.error("Failed to derive master key.")
         return
 
-    jsonLogins = getJsonLogins(args.directory)
-    logins = exportLogins(key, jsonLogins)
     # Hard-code to "\n" to fix Windows bug with every other row empty: [a, "", b, "", ...].
     writer = csv.writer(args.file, lineterminator="\n")
     writer.writerow(["url", "username", "password"])
@@ -536,7 +830,8 @@ def main_export(args):
 
 def main_import(args):
     # askpass handles stdin/tty detection for the password prompt automatically
-    key = askpass(args.directory)
+    # Native backend is read-only (export), so allow_native=False
+    key, _ = askpass(args.directory, allow_native=False)
 
     if not key:
         logging.error("Failed to derive master key.")
@@ -564,12 +859,28 @@ def makeParser():
         "import",
         description="imports a CSV with columns `url,username,password` (order insensitive)",
     )
+    parser_inspect = subparsers.add_parser(
+        "inspect", description="inspect key4.db metadata structures"
+    )
+    parser_inspect.add_argument(
+        "--reveal-keys",
+        action="store_true",
+        help="Show sensitive keys/salts/IVs in output",
+    )
 
     parser_import.add_argument(
-        "-f", "--file", dest="file", type=argparse.FileType("r", encoding="utf-8"), default=sys.stdin
+        "-f",
+        "--file",
+        dest="file",
+        type=argparse.FileType("r", encoding="utf-8"),
+        default=sys.stdin,
     )
     parser_export.add_argument(
-        "-f", "--file", dest="file", type=argparse.FileType("w", encoding="utf-8"), default=sys.stdout
+        "-f",
+        "--file",
+        dest="file",
+        type=argparse.FileType("w", encoding="utf-8"),
+        default=sys.stdout,
     )
 
     for sub in subparsers.choices.values():
@@ -590,12 +901,15 @@ def makeParser():
         sub.add_argument("-v", "--verbose", action="store_true")
         sub.add_argument("--debug", action="store_true")
 
+    parser_inspect.set_defaults(func=main_inspect)
+
     parser_import.set_defaults(func=main_import)
     parser_export.set_defaults(func=main_export)
 
     # Try to load argcomplete
     try:
         import argcomplete
+
         argcomplete.autocomplete(parser)
 
     except (ImportError, ModuleNotFoundError):
@@ -637,7 +951,7 @@ def main():
         try:
             args.func(args)
         except BrokenPipeError:
-            sys.stdout = os.fdopen(1, 'w')
+            sys.stdout = os.fdopen(1, "w")
 
     except NoDatabase:
         logging.error("Firefox password database is empty.")

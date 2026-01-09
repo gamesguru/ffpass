@@ -22,7 +22,7 @@ release: build	## Upload release to PyPI (via Twine)
 
 
 
-LINT_LOCS_PY ?= ffpass/ scripts tests/
+LINT_LOCS_PY ?= ffpass/ tests/
 
 .PHONY: format
 format:	## Not phased in yet, no-op
@@ -33,6 +33,7 @@ format:	## Not phased in yet, no-op
 .PHONY: lint
 lint:	## Lint the code
 	flake8 --count --show-source --statistics
+	ruff check ${LINT_LOCS_PY}
 
 
 .PHONY: test
@@ -54,5 +55,8 @@ clean:	## Clean up build files/cache
 	find . \
 		  -name .venv -prune \
 		  -o -name __pycache__ -print \
+		  -o -name *.egg -print \
 		  -o -name .pytest_cache -print \
+		  -o -name .coverage -print \
+		  -o -name .mypy_cache -print \
 		| xargs -r rm -rf

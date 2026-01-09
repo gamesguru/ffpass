@@ -1,14 +1,18 @@
 #!/usr/bin/env python3
 
-import ffpass
-from pathlib import Path
-import pytest
-import sqlite3
 import shutil
+import sqlite3
+from pathlib import Path
+
+import pytest
+
+import ffpass
 
 # This key corresponds to the static 'tests/firefox-84' profile in your repo
-TEST_KEY = b'\xbfh\x13\x1a\xda\xb5\x9d\xe3X\x10\xe0\xa8\x8a\xc2\xe5\xbcE\xf2I\r\xa2pm\xf4'
-MASTER_PASSWORD = 'test'
+TEST_KEY = (
+    b"\xbfh\x13\x1a\xda\xb5\x9d\xe3X\x10\xe0\xa8\x8a\xc2\xe5\xbcE\xf2I\r\xa2pm\xf4"
+)
+MASTER_PASSWORD = "test"
 MAGIC1 = b"\xf8\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01"
 
 
@@ -30,7 +34,7 @@ def mixed_key_profile(tmp_path):
     (multiple keys present).
     """
     # 1. Base the profile on an existing valid one
-    src = Path('tests/firefox-84')
+    src = Path("tests/firefox-84")
     dst = tmp_path / "firefox-mixed"
     shutil.copytree(src, dst)
 
@@ -50,8 +54,8 @@ def mixed_key_profile(tmp_path):
         row_list = list(row)
 
         # 4. Modify the UNIQUE 'id' column to avoid IntegrityError
-        if 'id' in col_names:
-            id_idx = col_names.index('id')
+        if "id" in col_names:
+            id_idx = col_names.index("id")
             original_id = row_list[id_idx]
 
             # Increment ID if integer, or change if bytes
@@ -59,7 +63,7 @@ def mixed_key_profile(tmp_path):
                 row_list[id_idx] = original_id + 100  # Ensure uniqueness
             else:
                 # Fallback for blobs/bytes
-                row_list[id_idx] = b'\xff' * len(original_id)
+                row_list[id_idx] = b"\xff" * len(original_id)
 
         # 5. Insert the duplicate row
         placeholders = ",".join(["?"] * len(row_list))
@@ -71,33 +75,33 @@ def mixed_key_profile(tmp_path):
 
 
 def test_firefox_key():
-    key = _get_key(Path('tests/firefox-84'))
+    key = _get_key(Path("tests/firefox-84"))
     assert key == TEST_KEY
 
 
 def test_firefox_mp_key():
-    key = _get_key(Path('tests/firefox-mp-84'), MASTER_PASSWORD)
+    key = _get_key(Path("tests/firefox-mp-84"), MASTER_PASSWORD)
     assert key == TEST_KEY
 
 
 def test_firefox_wrong_masterpassword_key():
     with pytest.raises(ffpass.WrongPassword):
-        _get_key(Path('tests/firefox-mp-84'), 'wrongpassword')
+        _get_key(Path("tests/firefox-mp-84"), "wrongpassword")
 
 
 def test_legacy_firefox_key():
-    key = _get_key(Path('tests/firefox-70'))
+    key = _get_key(Path("tests/firefox-70"))
     assert key == TEST_KEY
 
 
 def test_legacy_firefox_mp_key():
-    key = _get_key(Path('tests/firefox-mp-70'), MASTER_PASSWORD)
+    key = _get_key(Path("tests/firefox-mp-70"), MASTER_PASSWORD)
     assert key == TEST_KEY
 
 
 def test_legacy_firefox_wrong_masterpassword_key():
     with pytest.raises(ffpass.WrongPassword):
-        _get_key(Path('tests/firefox-mp-70'), 'wrongpassword')
+        _get_key(Path("tests/firefox-mp-70"), "wrongpassword")
 
 
 def test_mixed_key_retrieval(mixed_key_profile):

@@ -6,30 +6,11 @@ Created on Fri Dec 25 19:30:48 2025
 @author: shane
 """
 
-import shutil
 import sys
-from pathlib import Path
 from unittest.mock import patch
-
-import pytest
 
 HEADER = "url,username,password"
 EXPECTED_MIXED_OUTPUT = [HEADER, "http://www.mixedkeys.com,modern_user,modern_pass"]
-
-
-@pytest.fixture
-def clean_profile(tmp_path):
-    def _setup(profile_name):
-        src = Path("tests") / profile_name
-        dst = tmp_path / profile_name
-        if not src.exists():
-            pytest.fail(
-                f"Test profile '{profile_name}' not found. Run generate_mixed_profile.py first."
-            )
-        shutil.copytree(src, dst)
-        return dst
-
-    return _setup
 
 
 def run_ffpass_internal(mode, path):
@@ -41,6 +22,8 @@ def run_ffpass_internal(mode, path):
     # and avoid needing complex ASN.1 mocking for the password check.
     with (
         patch("sys.argv", test_args),
+        patch("sys.stdin.isatty", return_value=False),
+        patch("sys.stdin.readline", return_value=""),
         patch("ffpass.get_all_keys") as mock_get_keys,
         patch("ffpass.try_decrypt_login") as mock_decrypt_login,
     ):

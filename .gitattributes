@@ -1,0 +1,7 @@
+*.db filter=sqlite diff=sqlite
+
+# NOTE: you can also configure the git filter/smudge for this repo:
+# git config set --local filter.sqlite.clean=git-sqlite-clean %f
+# git config set --local filter.sqlite.smudge=git-sqlite-smudge %f
+# git config set --local filter.sqlite.required=true
+
