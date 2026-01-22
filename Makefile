@@ -9,6 +9,11 @@ _help:
 	@grep "##" $(MAKEFILE_LIST) | grep -v IGNORE_ME | sed -e 's/##//' | column -t -s $$'\t'
 
 
+.PHONY: deps
+deps:	## Install runtime and dev dependencies
+	PIP_USER=0 pip install -r requirements.txt -r requirements-dev.txt
+
+
 .PHONY: build
 build: lint	## Build release
 build:
